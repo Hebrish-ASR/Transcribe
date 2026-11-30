@@ -204,12 +204,16 @@ def run_job(data: bytes, timestamps: str = "segment", diarize: bool = False, num
     return result
 
 
-@app.function(image=api_image, secrets=[api_secret])
-@modal.asgi_app()
-def api():
+with api_image.imports():
+    # Module level so FastAPI can resolve the endpoint annotations (local imports left
+    # `UploadFile` as an unresolved forward ref: HTTP 500 on every submit, 2026-11-30).
     from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
     from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+
+@app.function(image=api_image, secrets=[api_secret])
+@modal.asgi_app()
+def api():
     web = FastAPI(title="Hebrish Transcribe")
     bearer = HTTPBearer(auto_error=False)
 
