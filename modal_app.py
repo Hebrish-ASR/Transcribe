@@ -59,11 +59,21 @@ def _env_cache() -> None:
 
 
 def decode_audio(data: bytes):
-    """Any format ffmpeg reads -> 16 kHz mono float32."""
+    """Any format ffmpeg reads -> 16 kHz mono float32.
+
+    Decoded from a temp file, not stdin: MP4/M4A files with the index (moov atom) at the end
+    cannot be read from a pipe, and ffmpeg then returns no samples (seen 2026-11-30)."""
+    import tempfile
     import numpy as np
-    out = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-ac", "1", "-ar", str(SR), "-f", "f32le", "pipe:1"],
-                         input=data, capture_output=True, check=True).stdout
-    return np.frombuffer(out, dtype=np.float32).copy()
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(data)
+        f.flush()
+        p = subprocess.run(["ffmpeg", "-v", "error", "-i", f.name, "-ac", "1", "-ar", str(SR), "-f", "f32le", "pipe:1"],
+                           capture_output=True)
+    x = np.frombuffer(p.stdout, dtype=np.float32).copy()
+    if p.returncode or len(x) < SR // 10:
+        raise ValueError(f"could not decode audio (ffmpeg exit {p.returncode}): {p.stderr.decode(errors='replace')[-300:]}")
+    return x
 
 
 def chunk_bounds(x, target_s: float = CHUNK_S, slack_s: float = CHUNK_SLACK_S) -> list[tuple[int, int]]:
