@@ -176,6 +176,7 @@ class Diarizer:
         import numpy as np
         from huggingface_hub import snapshot_download
         from pyannote.audio import Inference, Model
+        from pyannote.core import Segment
         from scipy.optimize import linear_sum_assignment
         repo = ref[3:] if ref.startswith("hf:") else ref
         d = snapshot_download(repo, token=os.environ["HF_TOKEN"], allow_patterns=["voiceprints.npz", "config.json"])
@@ -195,7 +196,10 @@ class Diarizer:
             # the 30 longest turns of 1 s or more are plenty for a stable centroid
             segs = sorted((t for t, _, l in ann.itertracks(yield_label=True) if l == lab and t.duration >= 1.0),
                           key=lambda t: -t.duration)[:30]
-            es = [np.asarray(self.inf.crop(audio, t)).ravel() for t in segs]
+            # pyannote rejects a crop that ends past the waveform (diarization can overshoot the end by ~0.1 s)
+            dur = audio["waveform"].shape[-1] / SR
+            es = [np.asarray(self.inf.crop(audio, Segment(t.start, min(t.end, dur)))).ravel()
+                  for t in segs if min(t.end, dur) - t.start >= 1.0]
             es = [e / np.linalg.norm(e) for e in es if np.all(np.isfinite(e))]
             if es:
                 m = np.mean(es, axis=0)
