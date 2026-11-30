@@ -30,6 +30,35 @@ upload ──► run_job (CPU) ──┬─► Asr (GPU): Sabich-Rolling, chunks
 - `transcribe.py`: a client (a uv script). It writes `.json` (full result), `.md` (readable,
   one paragraph per speaker turn) and, with timestamps, `.srt` and `.vtt`.
 
+## Known speakers (voiceprints)
+
+With `--voiceprints hf:<user>/<private repo>` (or `"voiceprints"` in the client config), each
+diarized speaker is compared against a pool of enrolled voices and named when it matches.
+- **Format:** the voiceprint repo holds `voiceprints.npz` (`names`, L2-normalised `centroids`) and
+  `config.json` (`embedding_model`), the format written by
+  [Known-Speaker-Transcription](https://github.com/danielrosehill/Known-Speaker-Transcription) `enroll`.
+- **Embedding:** each speaker is embedded from their 30 longest turns of 1 s or more
+  (`pyannote/wespeaker-voxceleb-resnet34-LM`).
+- **Matching:** names are assigned one-to-one by Hungarian assignment on cosine similarity, so the pool can be much
+  larger than the cast of a recording. A match also needs `min_similarity` (default **0.5**).
+- **Unmatched speakers** become `Unknown 1`, `Unknown 2`, …
+- **Output:** the result's `identification` field has the mapping and each speaker's best match with its score.
+
+Threshold evidence (2026-11-30, pool of 5):
+
+| Speaker | Best match | Cosine | Correct? |
+|---|---|---|---|
+| Mike, rehearsal chunk | Mike Nash | 0.93, 0.98 | yes (enrolled from the same recording) |
+| Moshe, rehearsal chunk | Moshe Silver | 0.94 | yes (same recording) |
+| AI voice clone of Daniel, podcast intro | Daniel | 0.72 | the voice is a clone of Daniel |
+| unrelated AI narrator | AC | 0.33 | **no**: below 0.5, stays Unknown |
+
+Not measured yet: true matches on held-out recordings. Raise `--min-similarity` if a stranger gets a
+name, lower it if a known person stays Unknown.
+
+**Voice clones match.** An AI clone of an enrolled voice can score as that person, as Daniel's
+clone did here (0.72).
+
 ## Deploy (your own Modal workspace)
 
 ```bash
@@ -102,7 +131,8 @@ Claude Code plugin) teaches an agent to run the client against your deployment.
 
 ## Not done yet
 
+- Speaker identification accuracy on held-out recordings (see Known speakers).
 - Exact (non-pause-stretched) alignment of NeMo word times at chunk edges has not been checked
   against a reference.
-- Speaker count other than 2 not tested.
+- Diarization without `--speakers` merged two people into one speaker on a 3-minute chunk (2026-11-30): pass `--speakers N` when you know it.
 - No speed figures yet for the L4 or T4 fallbacks.
