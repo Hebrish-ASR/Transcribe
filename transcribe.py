@@ -6,13 +6,15 @@
 
     uv run transcribe.py recording.m4a --diarize --speakers 2 --timestamps segment
     uv run transcribe.py recording.m4a --diarize --rename "Speaker 1=Mike" --rename "Speaker 2=Moshe"
+    uv run transcribe.py recording.m4a --voiceprints hf:you/your-private-voiceprints   # known voices get names
 
 Writes <out>.json (the full result), <out>.md (readable transcript) and, with timestamps,
 <out>.srt and <out>.vtt. <out> defaults to the audio path without its extension.
 
 Where the deployment is: --url / --api-key, else TRANSCRIBE_URL / TRANSCRIBE_API_KEY, else
 ~/.config/hebrish-transcribe/config.json: {"url": "...", "api_key": "..."} or
-{"url": "...", "api_key_cmd": "<shell command that prints the key>"}.
+{"url": "...", "api_key_cmd": "<shell command that prints the key>"}. Add "voiceprints": "hf:<repo>" there
+to match every diarized recording against your pool of known voices by default (--no-identify skips it).
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ def settings(args) -> tuple[str, str]:
         key = subprocess.run(cfg["api_key_cmd"], shell=True, capture_output=True, text=True, check=True).stdout.strip()
     if not url or not key:
         sys.exit(f"No deployment configured: pass --url/--api-key, set TRANSCRIBE_URL/TRANSCRIBE_API_KEY, or write {CONFIG}")
+    args.voiceprints = args.voiceprints or (None if args.no_identify or not args.diarize else cfg.get("voiceprints"))
     return url.rstrip("/"), key
 
 
@@ -100,6 +103,9 @@ def main() -> None:
     ap.add_argument("--timestamps", choices=["none", "segment", "word"], default="segment")
     ap.add_argument("--diarize", action="store_true", help="label speakers (Speaker 1, Speaker 2, ...)")
     ap.add_argument("--speakers", type=int, help="exact number of speakers, if known")
+    ap.add_argument("--voiceprints", metavar="hf:user/repo", help="name speakers from a pool of enrolled voices (implies --diarize)")
+    ap.add_argument("--min-similarity", type=float, default=0.3, help="cosine needed to accept a voiceprint match")
+    ap.add_argument("--no-identify", action="store_true", help="ignore the default voiceprints from the config file")
     ap.add_argument("--rename", action="append", default=[], metavar="'Speaker 1=Name'", help="name a speaker in the outputs")
     ap.add_argument("--render-only", action="store_true", help="re-render outputs from an existing result .json (e.g. after --rename)")
     ap.add_argument("-o", "--out", type=Path, help="output path without extension")
@@ -117,6 +123,8 @@ def main() -> None:
             data = {"timestamps": a.timestamps, "diarize": str(a.diarize).lower()}
             if a.speakers:
                 data["num_speakers"] = str(a.speakers)
+            if a.voiceprints:
+                data.update({"voiceprints": a.voiceprints, "min_similarity": str(a.min_similarity), "diarize": "true"})
             with a.audio.open("rb") as f:
                 resp = c.post(f"{url}/v1/transcripts", headers=h, data=data, files={"file": (a.audio.name, f)})
             resp.raise_for_status()
@@ -127,6 +135,8 @@ def main() -> None:
                 s = c.get(f"{url}/v1/transcripts/{job}", headers=h).json()
                 if s["status"] == "completed":
                     r = s["result"]
+                    if r.get("identification"):
+                        print("speakers: " + json.dumps(r["identification"]["best_match"]), file=sys.stderr)
                     break
                 if s["status"] == "error":
                     sys.exit(f"job {job} failed: {s.get('error')}")

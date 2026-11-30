@@ -26,6 +26,10 @@ ASR_REPO = os.environ.get("TRANSCRIBE_ASR_REPO", "Hebrish/Sabich-Rolling")
 ASR_FILE = os.environ.get("TRANSCRIBE_ASR_FILE", "Sabich-Rolling.nemo")
 ASR_REVISION = os.environ.get("TRANSCRIBE_ASR_REVISION", "main")
 DIARIZATION_MODEL = "pyannote/speaker-diarization-community-1"
+# Voiceprints (optional): a HF repo with voiceprints.npz (names, L2-normalised centroids) and config.json, in the
+# format written by github.com/danielrosehill/Known-Speaker-Transcription `enroll`.
+EMBEDDING_MODEL = "pyannote/wespeaker-voxceleb-resnet34-LM"
+MIN_SIMILARITY = 0.3  # a cluster whose best voiceprint cosine is under this stays unknown
 # Fallback order: the first type Modal can place wins (L4 24 GB is plenty for a 0.6B model).
 GPUS = ["L4", "A10G", "T4"]
 SR = 16000
@@ -47,7 +51,7 @@ asr_image = (
 diar_image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("ffmpeg")
-    .pip_install("pyannote.audio==4.1.1", "huggingface_hub>=0.25", "numpy")
+    .pip_install("pyannote.audio==4.1.1", "huggingface_hub>=0.25", "numpy", "scipy")
 )
 api_image = modal.Image.debian_slim(python_version="3.12").pip_install("fastapi[standard]")
 
@@ -144,7 +148,8 @@ class Diarizer:
         self.torch = torch
 
     @modal.method()
-    def diarize(self, data: bytes, num_speakers: int | None = None) -> dict:
+    def diarize(self, data: bytes, num_speakers: int | None = None, voiceprints: str | None = None,
+                min_similarity: float = MIN_SIMILARITY) -> dict:
         import time
         t0 = time.monotonic()
         x = decode_audio(data)
@@ -154,19 +159,72 @@ class Diarizer:
         # exclusive_speaker_diarization: one speaker at a time, meant for aligning with transcripts
         ann = getattr(out, "exclusive_speaker_diarization", None) or getattr(out, "speaker_diarization", out)
         turns = [{"start": round(t.start, 2), "end": round(t.end, 2), "speaker": str(s)} for t, s in ann]
-        return {"turns": turns, "diarization_model": DIARIZATION_MODEL, "diarization_s": round(time.monotonic() - t0, 1)}
+        res = {"diarization_model": DIARIZATION_MODEL}
+        if voiceprints:
+            ident = self.identify(audio, ann, voiceprints, min_similarity)
+            for t in turns:
+                t["name"] = ident["mapping"].get(t["speaker"])
+            res["identification"] = ident
+        res.update({"turns": turns, "diarization_s": round(time.monotonic() - t0, 1)})
+        return res
+
+    def identify(self, audio: dict, ann, ref: str, min_similarity: float) -> dict:
+        """Match each diarized cluster against a pool of enrolled voiceprints. Each name goes to at most one
+        cluster (Hungarian assignment on cosine), and only at or above `min_similarity`; the pool may be much
+        larger than the number of people in the recording."""
+        import json
+        import numpy as np
+        from huggingface_hub import snapshot_download
+        from pyannote.audio import Inference, Model
+        from scipy.optimize import linear_sum_assignment
+        repo = ref[3:] if ref.startswith("hf:") else ref
+        d = snapshot_download(repo, token=os.environ["HF_TOKEN"], allow_patterns=["voiceprints.npz", "config.json"])
+        vp = np.load(os.path.join(d, "voiceprints.npz"))
+        cfg = json.load(open(os.path.join(d, "config.json")))
+        names = [str(n) for n in vp["names"]]
+        cent = vp["centroids"].astype(np.float64)
+        cent /= np.linalg.norm(cent, axis=1, keepdims=True)
+        emb_model = cfg.get("embedding_model", EMBEDDING_MODEL)
+        if getattr(self, "emb_name", None) != emb_model:
+            self.inf = Inference(Model.from_pretrained(emb_model, token=os.environ["HF_TOKEN"]), window="whole",
+                                 device=self.torch.device("cuda"))
+            self.emb_name = emb_model
+        labels = sorted(ann.labels())
+        emb = {}
+        for lab in labels:
+            # the 30 longest turns of 1 s or more are plenty for a stable centroid
+            segs = sorted((t for t, _, l in ann.itertracks(yield_label=True) if l == lab and t.duration >= 1.0),
+                          key=lambda t: -t.duration)[:30]
+            es = [np.asarray(self.inf.crop(audio, t)).ravel() for t in segs]
+            es = [e / np.linalg.norm(e) for e in es if np.all(np.isfinite(e))]
+            if es:
+                m = np.mean(es, axis=0)
+                emb[lab] = m / np.linalg.norm(m)
+        S = np.array([[float(emb[lab] @ c) if lab in emb else -1.0 for c in cent] for lab in labels])
+        mapping = {}
+        if labels and names:
+            for i, j in zip(*linear_sum_assignment(-S)):
+                if S[i, j] >= min_similarity:
+                    mapping[labels[i]] = names[j]
+        best = {lab: {"name": names[int(np.argmax(S[i]))], "similarity": round(float(S[i].max()), 3)}
+                for i, lab in enumerate(labels)}
+        return {"voiceprints": ref, "pool_size": len(names), "min_similarity": min_similarity,
+                "mapping": mapping, "best_match": best}
 
 
-def assign_speakers(words: list[dict], turns: list[dict]) -> None:
+def assign_speakers(words: list[dict], turns: list[dict], identified: bool = False) -> None:
     """Each word gets the speaker of the turn covering its midpoint, else the nearest turn.
-    Speakers are renamed `Speaker 1`, `Speaker 2`, ... in order of first appearance."""
+    Identified speakers keep their enrolled name. The rest are renamed in order of first appearance:
+    `Speaker 1`, `Speaker 2`, ... or, when voiceprints were used, `Unknown 1`, `Unknown 2`, ..."""
     if not turns:
         return
     names: dict[str, str] = {}
+    prefix = "Unknown" if identified else "Speaker"
     for w in words:
         mid = (w["start"] + w["end"]) / 2
         best = min(turns, key=lambda t: 0 if t["start"] <= mid <= t["end"] else min(abs(mid - t["start"]), abs(mid - t["end"])))
-        names.setdefault(best["speaker"], f"Speaker {len(names) + 1}")
+        if best["speaker"] not in names:
+            names[best["speaker"]] = best.get("name") or f"{prefix} {sum(1 for n in names.values() if n.startswith(prefix + ' ')) + 1}"
         w["speaker"] = names[best["speaker"]]
 
 
@@ -191,18 +249,24 @@ def build_segments(words: list[dict], max_gap: float = 1.5, max_words: int = 40)
 
 
 @app.function(image=api_image.pip_install("numpy"), timeout=3600)
-def run_job(data: bytes, timestamps: str = "segment", diarize: bool = False, num_speakers: int | None = None) -> dict:
+def run_job(data: bytes, timestamps: str = "segment", diarize: bool = False, num_speakers: int | None = None,
+            voiceprints: str | None = None, min_similarity: float = MIN_SIMILARITY) -> dict:
     asr_call = Asr().transcribe.spawn(data)
-    diar = Diarizer().diarize.remote(data, num_speakers) if diarize else None
+    diarize = diarize or bool(voiceprints)
+    diar = Diarizer().diarize.remote(data, num_speakers, voiceprints, min_similarity) if diarize else None
     asr = asr_call.get()
     words = asr.pop("words")
     if diar:
-        assign_speakers(words, diar["turns"])
+        assign_speakers(words, diar["turns"], identified=bool(voiceprints))
     segs = build_segments(words)
     result = {"text": " ".join(s["text"] for s in segs), **asr}
     if diar:
         result.update({k: v for k, v in diar.items() if k != "turns"})
-        result["speakers"] = sorted({s["speaker"] for s in segs if "speaker" in s}, key=lambda n: int(n.split()[-1]))
+        seen: list[str] = []
+        for s in segs:
+            if "speaker" in s and s["speaker"] not in seen:
+                seen.append(s["speaker"])
+        result["speakers"] = seen  # in order of first appearance
     if timestamps == "none" and not diar:
         return result
     for s in segs:
@@ -237,10 +301,11 @@ def api():
 
     @web.post("/v1/transcripts", dependencies=[Depends(auth)])
     async def submit(file: UploadFile = File(...), timestamps: str = Form("segment"),
-                     diarize: bool = Form(False), num_speakers: int | None = Form(None)):
+                     diarize: bool = Form(False), num_speakers: int | None = Form(None),
+                     voiceprints: str | None = Form(None), min_similarity: float = Form(MIN_SIMILARITY)):
         if timestamps not in ("none", "segment", "word"):
             raise HTTPException(400, "timestamps must be none, segment or word")
-        call = run_job.spawn(await file.read(), timestamps, diarize, num_speakers)
+        call = run_job.spawn(await file.read(), timestamps, diarize, num_speakers, voiceprints or None, min_similarity)
         return {"id": call.object_id, "status": "queued"}
 
     @web.get("/v1/transcripts/{job_id}", dependencies=[Depends(auth)])
