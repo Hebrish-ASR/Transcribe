@@ -29,7 +29,7 @@ DIARIZATION_MODEL = "pyannote/speaker-diarization-community-1"
 # Voiceprints (optional): a HF repo with voiceprints.npz (names, L2-normalised centroids) and config.json, in the
 # format written by github.com/danielrosehill/Known-Speaker-Transcription `enroll`.
 EMBEDDING_MODEL = "pyannote/wespeaker-voxceleb-resnet34-LM"
-MIN_SIMILARITY = 0.3  # a cluster whose best voiceprint cosine is under this stays unknown
+MIN_SIMILARITY = 0.5  # under this a cluster stays unknown. 2026-11-30: true matches 0.72-0.98, an unknown AI voice scored 0.33 against AC
 # Fallback order: the first type Modal can place wins (L4 24 GB is plenty for a 0.6B model).
 GPUS = ["L4", "A10G", "T4"]
 SR = 16000

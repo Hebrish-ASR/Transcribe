@@ -104,7 +104,7 @@ def main() -> None:
     ap.add_argument("--diarize", action="store_true", help="label speakers (Speaker 1, Speaker 2, ...)")
     ap.add_argument("--speakers", type=int, help="exact number of speakers, if known")
     ap.add_argument("--voiceprints", metavar="hf:user/repo", help="name speakers from a pool of enrolled voices (implies --diarize)")
-    ap.add_argument("--min-similarity", type=float, default=0.3, help="cosine needed to accept a voiceprint match")
+    ap.add_argument("--min-similarity", type=float, default=0.5, help="cosine needed to accept a voiceprint match")
     ap.add_argument("--no-identify", action="store_true", help="ignore the default voiceprints from the config file")
     ap.add_argument("--rename", action="append", default=[], metavar="'Speaker 1=Name'", help="name a speaker in the outputs")
     ap.add_argument("--render-only", action="store_true", help="re-render outputs from an existing result .json (e.g. after --rename)")
