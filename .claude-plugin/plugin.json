@@ -1,0 +1,7 @@
+{
+  "name": "hebrish-transcribe",
+  "description": "Long-form transcription of recordings in English with Hebrew words (Hebrish models), with optional timestamps and speaker diarization, through your own Hebrish Transcribe deployment on Modal.",
+  "version": "1.0.0",
+  "license": "MIT",
+  "repository": "https://github.com/Hebrish-ASR/Transcribe"
+}
