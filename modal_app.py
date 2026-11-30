@@ -16,8 +16,6 @@ Pieces:
 - `api` (CPU, FastAPI): POST /v1/transcripts, GET /v1/transcripts/{id}. Bearer TRANSCRIBE_API_KEY.
 """
 
-from __future__ import annotations
-
 import os
 import subprocess
 
